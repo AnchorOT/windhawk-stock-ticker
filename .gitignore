@@ -1,0 +1,9 @@
+# Reference / workspace-only files (not part of the mod)
+media.cpp
+mod.cpp
+Taskbar Clock Customization.cpp
+taskbar docker.cpp
+
+# Tooling
+.agents/
+.codex/
