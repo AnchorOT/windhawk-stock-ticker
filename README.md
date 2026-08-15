@@ -12,10 +12,6 @@
    （或直接打开该文件），编译并启用。
 3. 在设置中填写股票代码/名称，调整位置、刷新间隔、显示内容、颜色等。
 
-也可将本仓库的 `stock-ticker.wh.cpp` 提交到
-[Windhawk 官方 mods 仓库](https://github.com/ramensoftware/windhawk-mods)
-（`mods/stock-ticker.wh.cpp`），提交后即可从 Windhawk 内直接安装。
-
 ## 功能
 
 - 支持 A 股（`sh` / `sz` / `bj`）、港股（`hk`）、美股（`us`）、常见指数
