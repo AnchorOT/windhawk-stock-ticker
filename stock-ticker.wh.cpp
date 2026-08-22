@@ -4,7 +4,7 @@
 // @name:zh-CN      股票盯盘
 // @description     Live A-share, Hong Kong and US stock quotes embedded in the Windows 11 taskbar, with switchable Tencent/Eastmoney data sources and customizable display
 // @description:zh-CN 在 Windows 11 任务栏嵌入 A 股、港股、美股实时行情，支持腾讯/东方财富数据源切换与显示自定义
-// @version         1.0.0
+// @version         1.0.1
 // @author          AnchorOT
 // @github          https://github.com/AnchorOT
 // @homepage        https://github.com/AnchorOT/windhawk-stock-ticker
@@ -813,6 +813,7 @@ static bool LooksLikeDirectCode(const std::wstring& lowerInput) {
 // Resolves a user-entered symbol (name or code) to a quote API code, using
 // the Tencent smartbox search endpoint for Chinese-name lookup.
 static std::map<std::wstring, std::wstring> g_resolvedCodes;
+static std::mutex g_resolvedCodesMutex;
 
 static std::wstring ResolveSymbol(const std::wstring& input,
                                   bool enableSearch) {
@@ -826,9 +827,12 @@ static std::wstring ResolveSymbol(const std::wstring& input,
         return input;
     }
 
-    auto cached = g_resolvedCodes.find(lower);
-    if (cached != g_resolvedCodes.end()) {
-        return cached->second;
+    {
+        std::lock_guard<std::mutex> lock(g_resolvedCodesMutex);
+        auto cached = g_resolvedCodes.find(lower);
+        if (cached != g_resolvedCodes.end()) {
+            return cached->second;
+        }
     }
 
     std::wstring url =
@@ -854,7 +858,10 @@ static std::wstring ResolveSymbol(const std::wstring& input,
         return input;
     }
 
-    g_resolvedCodes[lower] = resolved;
+    {
+        std::lock_guard<std::mutex> lock(g_resolvedCodesMutex);
+        g_resolvedCodes[lower] = resolved;
+    }
     return resolved;
 }
 
@@ -1184,7 +1191,7 @@ static HANDLE g_fetchThread = nullptr;
 using WindowThreadProc = void (*)(void*);
 static bool RunFromWindowThread(HWND hWnd, WindowThreadProc proc, void* param);
 static void UpdateTickerContents();
-static void TryInjectIfNeeded();
+static bool InjectTickerGrid(bool logDeferred = true);
 
 // ---------------------------------------------------------------------------
 // Fetching
@@ -1207,6 +1214,17 @@ struct MarketStatus {
 };
 
 static MarketStatus g_marketStatus;
+static std::mutex g_marketStatusMutex;
+
+static MarketStatus GetMarketStatusSnapshot() {
+    std::lock_guard<std::mutex> lock(g_marketStatusMutex);
+    return g_marketStatus;
+}
+
+static void SetMarketStatus(MarketStatus status) {
+    std::lock_guard<std::mutex> lock(g_marketStatusMutex);
+    g_marketStatus = std::move(status);
+}
 
 enum class Market { AShare, HK, US, Other };
 
@@ -1402,7 +1420,7 @@ static void FetchMarketStatus() {
         if (ParseMarketStatus(text, parsed)) {
             parsed.valid = true;
             parsed.fetchedTick = GetTickCount();
-            g_marketStatus = parsed;
+            SetMarketStatus(parsed);
             Wh_Log(L"StockTicker: market status A=%d HK=%d US=%d labels=%s/%s/%s",
                    parsed.aShareOpen ? 1 : 0, parsed.hkOpen ? 1 : 0,
                    parsed.usOpen ? 1 : 0, parsed.aShareLabel.c_str(),
@@ -1490,10 +1508,6 @@ static bool AnyConfiguredMarketOpen(const Settings& settings,
 
 static DWORD WINAPI FetchThreadProc(LPVOID) {
     while (!g_stop) {
-        // The taskbar XAML is often not ready when the mod starts at boot, so
-        // keep trying to inject on every poll until the ticker is in place.
-        TryInjectIfNeeded();
-
         Settings settings = GetSettingsSnapshot();
 
         bool needMarketStatus = settings.tradingHoursOnly ||
@@ -1503,9 +1517,11 @@ static DWORD WINAPI FetchThreadProc(LPVOID) {
             // deriving trading hours from the local clock. This also handles
             // holidays, suspensions and lunch breaks automatically. Refresh
             // the cached status at most once every 30 seconds.
-            if (!g_marketStatus.valid ||
-                GetTickCount() - g_marketStatus.fetchedTick >= 30 * 1000) {
+            MarketStatus marketStatus = GetMarketStatusSnapshot();
+            if (!marketStatus.valid ||
+                GetTickCount() - marketStatus.fetchedTick >= 30 * 1000) {
                 FetchMarketStatus();
+                marketStatus = GetMarketStatusSnapshot();
                 // The status may have changed (open/close/hidden): refresh the
                 // taskbar UI so closed-display modes kick in promptly.
                 HWND hWnd = g_taskbarWnd;
@@ -1517,8 +1533,8 @@ static DWORD WINAPI FetchThreadProc(LPVOID) {
             }
 
             bool marketClosed =
-                g_marketStatus.valid &&
-                !AnyConfiguredMarketOpen(settings, g_marketStatus);
+                marketStatus.valid &&
+                !AnyConfiguredMarketOpen(settings, marketStatus);
             if (marketClosed &&
                 (settings.tradingHoursOnly ||
                  settings.closedDisplay != L"keep")) {
@@ -1533,7 +1549,6 @@ static DWORD WINAPI FetchThreadProc(LPVOID) {
                         WAIT_OBJECT_0) {
                         break;
                     }
-                    TryInjectIfNeeded();
                 }
                 continue;
             }
@@ -1680,7 +1695,6 @@ static DWORD WINAPI FetchThreadProc(LPVOID) {
             if (WaitForSingleObject(g_refreshEvent, 500) == WAIT_OBJECT_0) {
                 break;
             }
-            TryInjectIfNeeded();
         }
     }
 
@@ -1924,16 +1938,22 @@ static XamlRoot GetTaskbarXamlRoot(HWND hTaskbarWnd) {
 
 static constexpr wchar_t kTickerGridName[] = L"StockTickerGrid";
 
-static Grid g_tickerGrid = nullptr;
-static Grid g_injectionParent = nullptr;
+// These objects have taskbar UI-thread affinity. They are cleared by
+// RemoveTickerGrid on that thread during normal unload; suppressing global
+// destructors also keeps Explorer shutdown/restart out of the XAML runtime.
+[[clang::no_destroy]] static Grid g_tickerGrid = nullptr;
+[[clang::no_destroy]] static Grid g_injectionParent = nullptr;
 static int g_tickerColumn = -1;
-static Flyout g_overflowFlyout = nullptr;
-static StackPanel g_overflowPanel = nullptr;
+[[clang::no_destroy]] static FrameworkElement g_deferredInjectionRoot =
+    nullptr;
+static winrt::event_token g_deferredInjectionLayoutToken{};
+[[clang::no_destroy]] static Flyout g_overflowFlyout = nullptr;
+[[clang::no_destroy]] static StackPanel g_overflowPanel = nullptr;
 static bool g_overflowFlyoutOpen = false;
-static DispatcherTimer g_hoverTimer = nullptr;
+[[clang::no_destroy]] static DispatcherTimer g_hoverStateTimer = nullptr;
 static bool g_hoverPending = false;
-static DispatcherTimer g_closeTimer = nullptr;
-static bool g_closePending = false;
+static ULONGLONG g_hoverEnteredTick = 0;
+static ULONGLONG g_pointerOutsideSince = 0;
 static bool g_flyoutRectValid = false;
 static double g_flyoutRectX = 0;
 static double g_flyoutRectY = 0;
@@ -1948,7 +1968,7 @@ struct QuoteBlock {
     TextBlock separator;
     TextBlock value;
 };
-static std::vector<QuoteBlock> g_quoteBlocks;
+[[clang::no_destroy]] static std::vector<QuoteBlock> g_quoteBlocks;
 
 struct DisplayItem {
     bool isStatus = false;
@@ -2093,6 +2113,39 @@ static Grid FindTaskbarRootGrid(FrameworkElement const& root) {
     return rootGrid ? rootGrid.try_as<Grid>() : nullptr;
 }
 
+// The taskbar window can be created before SystemTrayFrameGrid is added to
+// the visual tree. Keep one layout listener until that specific UI target is
+// available; this is event-driven, not a timer or a bounded retry loop.
+static void ClearDeferredInjectionListener() {
+    if (g_deferredInjectionRoot) {
+        try {
+            g_deferredInjectionRoot.LayoutUpdated(
+                g_deferredInjectionLayoutToken);
+        } catch (...) {
+        }
+    }
+    g_deferredInjectionRoot = nullptr;
+    g_deferredInjectionLayoutToken = {};
+}
+
+static void WaitForInjectionTarget(FrameworkElement const& root) {
+    if (!root || g_deferredInjectionRoot == root) {
+        return;
+    }
+
+    ClearDeferredInjectionListener();
+    g_deferredInjectionRoot = root;
+    g_deferredInjectionLayoutToken = root.LayoutUpdated(
+        [](auto const&, auto const&) {
+            if (g_unloading) {
+                ClearDeferredInjectionListener();
+                return;
+            }
+            InjectTickerGrid(false);
+        });
+    Wh_Log(L"StockTicker: waiting for taskbar layout to create injection target");
+}
+
 static FrameworkElement FindStartButton(Grid const& rootGrid) {
     if (!rootGrid) {
         return nullptr;
@@ -2105,12 +2158,12 @@ static FrameworkElement FindStartButton(Grid const& rootGrid) {
 }
 
 struct InjectionTarget {
-    Grid grid;
+    Grid grid = nullptr;
     int column = -1;
 };
 
-static InjectionTarget ResolveInjectionTarget(FrameworkElement const& root) {
-    Settings settings = GetSettingsSnapshot();
+static InjectionTarget ResolveInjectionTarget(FrameworkElement const& root,
+                                              Settings const& settings) {
 
     FrameworkElement trayFrame = FindChildByName(root, L"SystemTrayFrameGrid");
     Grid trayGrid = trayFrame ? trayFrame.try_as<Grid>() : nullptr;
@@ -2194,51 +2247,30 @@ static void ApplyFlyoutFont(TextBlock block, const Settings& settings) {
     }
 }
 
-// Hover is debounced like the built-in taskbar flyouts so it triggers
-// reliably without popping open on every pointer wiggle.
-static void StartHoverTimer() {
-    if (!g_hoverTimer || g_unloading) {
+// Pointer events only wake the state machine. A single timer owns both the
+// delayed opening and delayed closing decisions.
+static void StartHoverTracking() {
+    if (!g_hoverStateTimer || g_unloading || g_overflowFlyoutOpen) {
         return;
     }
-    g_hoverPending = true;
+    if (!g_hoverPending) {
+        g_hoverPending = true;
+        g_hoverEnteredTick = GetTickCount64();
+    }
     try {
-        g_hoverTimer.Start();
+        g_hoverStateTimer.Start();
     } catch (...) {
     }
 }
 
-static void CancelHoverTimer() {
+static void CancelPendingHover() {
     g_hoverPending = false;
-    if (!g_hoverTimer) {
-        return;
-    }
-    try {
-        g_hoverTimer.Stop();
-    } catch (...) {
-    }
-}
-
-// The flyout is kept open while the pointer is over the ticker or the flyout
-// itself. When the pointer leaves both, it is hidden after a short delay.
-static void StartCloseTimer() {
-    if (!g_closeTimer || g_unloading) {
-        return;
-    }
-    g_closePending = true;
-    try {
-        g_closeTimer.Start();
-    } catch (...) {
-    }
-}
-
-static void CancelCloseTimer() {
-    g_closePending = false;
-    if (!g_closeTimer) {
-        return;
-    }
-    try {
-        g_closeTimer.Stop();
-    } catch (...) {
+    g_hoverEnteredTick = 0;
+    if (!g_overflowFlyoutOpen && g_hoverStateTimer) {
+        try {
+            g_hoverStateTimer.Stop();
+        } catch (...) {
+        }
     }
 }
 
@@ -2265,14 +2297,139 @@ static bool IsPointInElement(FrameworkElement const& element,
     }
 }
 
-// The flyout is rendered outside the ticker's visual tree, so its bounds are
-// tracked in root coordinates when it is shown.
+// Prefer live visual bounds of the overflow panel. Fall back to the last
+// estimated rectangle with a small pad so edge hover still counts.
 static bool IsPointerInFlyout(winrt::Windows::Foundation::Point const& pt) {
+    try {
+        if (g_overflowPanel && g_tickerGrid) {
+            auto xamlRoot = g_tickerGrid.XamlRoot();
+            auto rootContent =
+                xamlRoot ? xamlRoot.Content().try_as<FrameworkElement>()
+                         : nullptr;
+            if (rootContent &&
+                IsPointInElement(g_overflowPanel, rootContent, pt)) {
+                return true;
+            }
+        }
+    } catch (...) {
+    }
+
     if (!g_flyoutRectValid || g_flyoutRectW <= 0.0 || g_flyoutRectH <= 0.0) {
         return false;
     }
-    return pt.X >= g_flyoutRectX && pt.X <= g_flyoutRectX + g_flyoutRectW &&
-           pt.Y >= g_flyoutRectY && pt.Y <= g_flyoutRectY + g_flyoutRectH;
+    // Include the FlyoutPresenter padding and a small rounding allowance.
+    constexpr double kPad = 6.0;
+    return pt.X >= g_flyoutRectX - kPad &&
+           pt.X <= g_flyoutRectX + g_flyoutRectW + kPad &&
+           pt.Y >= g_flyoutRectY - kPad &&
+           pt.Y <= g_flyoutRectY + g_flyoutRectH + kPad;
+}
+
+// After the flyout is open, store the panel's true bounds in root coordinates.
+static void RefreshFlyoutRectFromPanel() {
+    g_flyoutRectValid = false;
+    if (!g_overflowPanel || !g_tickerGrid) {
+        return;
+    }
+    try {
+        auto xamlRoot = g_tickerGrid.XamlRoot();
+        auto rootContent =
+            xamlRoot ? xamlRoot.Content().try_as<FrameworkElement>() : nullptr;
+        if (!rootContent) {
+            return;
+        }
+        double w = g_overflowPanel.ActualWidth();
+        double h = g_overflowPanel.ActualHeight();
+        if (w <= 0.0 || h <= 0.0) {
+            g_overflowPanel.Measure(winrt::Windows::Foundation::Size{
+                std::numeric_limits<float>::infinity(),
+                std::numeric_limits<float>::infinity()});
+            w = g_overflowPanel.DesiredSize().Width;
+            h = g_overflowPanel.DesiredSize().Height;
+        }
+        if (w <= 0.0 || h <= 0.0) {
+            return;
+        }
+        auto transform = g_overflowPanel.TransformToVisual(rootContent);
+        auto origin = transform.TransformPoint({0.f, 0.f});
+        g_flyoutRectX = origin.X;
+        g_flyoutRectY = origin.Y;
+        g_flyoutRectW = w;
+        g_flyoutRectH = h;
+        g_flyoutRectValid = true;
+    } catch (...) {
+        g_flyoutRectValid = false;
+    }
+}
+
+static void ShowOverflowFlyout();
+static void HideOverflowFlyout();
+
+// Unified taskbar-style hover state machine. XAML events start/cancel the
+// pending-open state; once open, actual cursor position controls keep-alive
+// and delayed close even if PointerExited is lost outside the taskbar window.
+static void TickHoverState() {
+    if (g_unloading) {
+        if (g_hoverStateTimer) {
+            g_hoverStateTimer.Stop();
+        }
+        return;
+    }
+
+    ULONGLONG now = GetTickCount64();
+    if (g_hoverPending && !g_overflowFlyoutOpen) {
+        if (g_hoverEnteredTick && now - g_hoverEnteredTick >= 60) {
+            g_hoverPending = false;
+            g_hoverEnteredTick = 0;
+            ShowOverflowFlyout();
+        }
+        return;
+    }
+
+    if (!g_overflowFlyoutOpen || !g_tickerGrid || !g_taskbarWnd) {
+        g_pointerOutsideSince = 0;
+        if (g_hoverStateTimer) {
+            g_hoverStateTimer.Stop();
+        }
+        return;
+    }
+
+    try {
+        POINT cursor{};
+        if (!GetCursorPos(&cursor)) {
+            return;
+        }
+        ScreenToClient(g_taskbarWnd, &cursor);
+
+        UINT dpi = GetDpiForWindow(g_taskbarWnd);
+        if (!dpi) {
+            dpi = 96;
+        }
+        winrt::Windows::Foundation::Point pt{
+            static_cast<float>(MulDiv(cursor.x, 96, dpi)),
+            static_cast<float>(MulDiv(cursor.y, 96, dpi))};
+
+        auto xamlRoot = g_tickerGrid.XamlRoot();
+        auto rootContent =
+            xamlRoot ? xamlRoot.Content().try_as<FrameworkElement>() : nullptr;
+        if (!rootContent) {
+            return;
+        }
+
+        if (IsPointInElement(g_tickerGrid, rootContent, pt) ||
+            IsPointerInFlyout(pt)) {
+            g_pointerOutsideSince = 0;
+            return;
+        }
+
+        if (!g_pointerOutsideSince) {
+            g_pointerOutsideSince = now;
+        } else if (now - g_pointerOutsideSince >= 120) {
+            g_pointerOutsideSince = 0;
+            HideOverflowFlyout();
+        }
+    } catch (...) {
+    }
 }
 
 // Shows the overflow flyout pinned above the ticker (flush with the taskbar,
@@ -2585,102 +2742,79 @@ static Grid BuildTickerGrid() {
         }
         flyout.Opened([](auto const&, auto const&) {
             g_overflowFlyoutOpen = true;
+            g_hoverPending = false;
+            g_hoverEnteredTick = 0;
+            g_pointerOutsideSince = 0;
+            RefreshFlyoutRectFromPanel();
+            if (g_hoverStateTimer) {
+                g_hoverStateTimer.Start();
+            }
         });
         flyout.Closed([](auto const&, auto const&) {
             g_overflowFlyoutOpen = false;
+            g_pointerOutsideSince = 0;
+            if (!g_hoverPending && g_hoverStateTimer) {
+                g_hoverStateTimer.Stop();
+            }
+            g_flyoutRectValid = false;
         });
         StackPanel tipPanel;
         tipPanel.Orientation(Orientation::Vertical);
         tipPanel.Margin({0, 0, 0, 0});
         tipPanel.MaxWidth(600);
+        // Transparent background so empty padding still receives pointer
+        // events (otherwise only glyphs hit-test).
+        try {
+            tipPanel.Background(
+                SolidColorBrush{winrt::Windows::UI::Colors::Transparent()});
+        } catch (...) {
+        }
         flyout.Content(tipPanel);
         g_overflowFlyout = flyout;
         g_overflowPanel = tipPanel;
 
         // Keep the flyout open while the pointer is over it.
         tipPanel.PointerEntered(
-            [](auto const&, auto const&) { CancelCloseTimer(); });
-        tipPanel.PointerExited([](auto const&,
-                                  winrt::Windows::UI::Xaml::Input::
-                                      PointerRoutedEventArgs const& e) {
-            if (g_tickerGrid) {
-                auto xamlRoot = g_tickerGrid.XamlRoot();
-                auto rootContent =
-                    xamlRoot
-                        ? xamlRoot.Content().try_as<FrameworkElement>()
-                        : nullptr;
-                if (rootContent) {
-                    auto pt = e.GetCurrentPoint(rootContent).Position();
-                    if (IsPointInElement(g_overflowPanel, rootContent, pt) ||
-                        IsPointInElement(g_tickerGrid, rootContent, pt) ||
-                        IsPointerInFlyout(pt)) {
-                        CancelCloseTimer();
-                        return;
-                    }
-                }
-            }
-            StartCloseTimer();
+            [](auto const&, auto const&) { g_pointerOutsideSince = 0; });
+        tipPanel.PointerMoved(
+            [](auto const&, auto const&) { g_pointerOutsideSince = 0; });
+        tipPanel.PointerExited([](auto const&, auto const&) {
+            // The state timer observes the actual cursor and starts the close
+            // grace period only after it is outside both regions.
         });
     } catch (...) {
     }
 
-    if (!g_hoverTimer) {
+    if (!g_hoverStateTimer) {
         DispatcherTimer timer;
         timer.Interval(winrt::Windows::Foundation::TimeSpan{
-            std::chrono::milliseconds(400)});
+            std::chrono::milliseconds(30)});
         timer.Tick([](auto const&, auto const&) {
-            try {
-                g_hoverTimer.Stop();
-            } catch (...) {
-            }
-            if (g_hoverPending) {
-                ShowOverflowFlyout();
-            }
+            TickHoverState();
         });
-        g_hoverTimer = timer;
-    }
-
-    if (!g_closeTimer) {
-        DispatcherTimer timer;
-        timer.Interval(winrt::Windows::Foundation::TimeSpan{
-            std::chrono::milliseconds(500)});
-        timer.Tick([](auto const&, auto const&) {
-            try {
-                g_closeTimer.Stop();
-            } catch (...) {
-            }
-            if (g_closePending) {
-                HideOverflowFlyout();
-            }
-        });
-        g_closeTimer = timer;
+        g_hoverStateTimer = timer;
     }
 
     g_pointerEnteredToken = grid.PointerEntered(
         [](auto const&, auto const&) {
-            CancelCloseTimer();
-            StartHoverTimer();
+            g_pointerOutsideSince = 0;
+            StartHoverTracking();
         });
     g_pointerExitedToken = grid.PointerExited(
-        [grid](auto const&,
-               winrt::Windows::UI::Xaml::Input::PointerRoutedEventArgs const& e) {
-            CancelHoverTimer();
-            auto xamlRoot = grid.XamlRoot();
-            auto rootContent =
-                xamlRoot ? xamlRoot.Content().try_as<FrameworkElement>()
-                         : nullptr;
-            if (rootContent) {
-                auto pt = e.GetCurrentPoint(rootContent).Position();
-                if (IsPointInElement(grid, rootContent, pt) ||
-                    IsPointerInFlyout(pt)) {
-                    CancelCloseTimer();
-                    return;
-                }
+        [](auto const&, auto const&) {
+            if (!g_overflowFlyoutOpen) {
+                CancelPendingHover();
             }
-            StartCloseTimer();
         });
     g_pointerMovedToken = grid.PointerMoved(
-        [](auto const&, auto const&) { CancelCloseTimer(); });
+        [](auto const&, auto const&) {
+            g_pointerOutsideSince = 0;
+            // PointerEntered can be missed while the taskbar visual tree is
+            // rearranging. Movement inside the ticker is a reliable fallback.
+            if (!g_overflowFlyoutOpen && !g_hoverPending) {
+                StartHoverTracking();
+            }
+        });
 
     return grid;
 }
@@ -2884,6 +3018,10 @@ static void UpdateTickerContents() {
         bool perMarket = settings.closedDisplay == L"per_status" ||
                          settings.closedDisplay == L"per_hidden";
 
+        // Snapshot under lock so UI thread never races the fetch thread
+        // (MarketStatus contains std::wstring fields).
+        MarketStatus marketStatus = GetMarketStatusSnapshot();
+
         if (g_tickerGrid) {
             g_tickerGrid.Visibility(Visibility::Visible);
         }
@@ -2913,7 +3051,7 @@ static void UpdateTickerContents() {
                     code = settings.symbols[si];
                 }
                 Market market = GetMarketForCode(code);
-                if (IsMarketOpen(g_marketStatus, market)) {
+                if (IsMarketOpen(marketStatus, market)) {
                     if (stockBudget > 0) {
                         displayItems.push_back({false, si, market});
                         stockBudget--;
@@ -2968,7 +3106,7 @@ static void UpdateTickerContents() {
             if (item.isStatus) {
                 // A closed market: hide its stocks, show its status.
                 nameText = GetMarketName(item.market);
-                valueText = GetMarketStatusLabel(item.market, g_marketStatus);
+                valueText = GetMarketStatusLabel(item.market, marketStatus);
                 valueBrush = nameBrush;
             } else if (item.quoteIndex < quotes.size()) {
                 const Quote& quote = quotes[item.quoteIndex];
@@ -3036,10 +3174,13 @@ static void UpdateTickerContents() {
 // Runs on the taskbar UI thread.
 static void RemoveTickerGrid() {
     if (!g_injectionParent) {
-        CancelHoverTimer();
-        g_hoverTimer = nullptr;
-        CancelCloseTimer();
-        g_closeTimer = nullptr;
+        if (g_hoverStateTimer) {
+            g_hoverStateTimer.Stop();
+        }
+        g_hoverStateTimer = nullptr;
+        g_hoverPending = false;
+        g_hoverEnteredTick = 0;
+        g_pointerOutsideSince = 0;
         g_flyoutRectValid = false;
         HideOverflowFlyout();
         g_tickerGrid = nullptr;
@@ -3089,10 +3230,13 @@ static void RemoveTickerGrid() {
     } catch (...) {
     }
 
-    CancelHoverTimer();
-    g_hoverTimer = nullptr;
-    CancelCloseTimer();
-    g_closeTimer = nullptr;
+    if (g_hoverStateTimer) {
+        g_hoverStateTimer.Stop();
+    }
+    g_hoverStateTimer = nullptr;
+    g_hoverPending = false;
+    g_hoverEnteredTick = 0;
+    g_pointerOutsideSince = 0;
     g_flyoutRectValid = false;
     HideOverflowFlyout();
     g_tickerGrid = nullptr;
@@ -3104,9 +3248,12 @@ static void RemoveTickerGrid() {
 }
 
 // Runs on the taskbar UI thread.
-static bool InjectTickerGrid() {
+static bool InjectTickerGrid(bool logDeferred) {
     HWND hWnd = g_taskbarWnd ? g_taskbarWnd : FindCurrentProcessTaskbarWnd();
     if (!hWnd) {
+        if (logDeferred) {
+            Wh_Log(L"StockTicker: inject deferred: Shell_TrayWnd not found");
+        }
         return false;
     }
     g_taskbarWnd = hWnd;
@@ -3114,17 +3261,43 @@ static bool InjectTickerGrid() {
     try {
         XamlRoot xamlRoot = GetTaskbarXamlRoot(hWnd);
         if (!xamlRoot) {
+            if (logDeferred) {
+                Wh_Log(L"StockTicker: inject deferred: XamlRoot unavailable");
+            }
             return false;
         }
 
         FrameworkElement root =
             xamlRoot.Content().try_as<FrameworkElement>();
         if (!root) {
+            if (logDeferred) {
+                Wh_Log(L"StockTicker: inject deferred: XamlRoot content unavailable");
+            }
             return false;
         }
 
-        InjectionTarget target = ResolveInjectionTarget(root);
+        // Keep the position and the resolved target from the same settings
+        // snapshot. A settings update may otherwise make the diagnostic say
+        // "tray_left" while the target was resolved for a root-overlay mode.
+        Settings settings = GetSettingsSnapshot();
+        InjectionTarget target = ResolveInjectionTarget(root, settings);
         if (!target.grid) {
+            WaitForInjectionTarget(root);
+            if (logDeferred) {
+                Wh_Log(L"StockTicker: inject deferred: target grid unavailable (position=%s)",
+                       settings.position.c_str());
+            }
+            return false;
+        }
+
+        const bool trayPosition =
+            settings.position == L"tray_left" ||
+            settings.position == L"tray_right" ||
+            settings.position == L"tray_before_clock" ||
+            settings.position == L"tray_after_clock";
+        if (trayPosition && target.column < 0) {
+            Wh_Log(L"StockTicker: inject rejected: tray position resolved to root overlay (position=%s)",
+                   settings.position.c_str());
             return false;
         }
 
@@ -3132,10 +3305,9 @@ static bool InjectTickerGrid() {
 
         Grid ticker = BuildTickerGrid();
         if (!ticker) {
+            Wh_Log(L"StockTicker: inject failed: BuildTickerGrid returned null");
             return false;
         }
-
-        Settings settings = GetSettingsSnapshot();
 
         if (target.column < 0) {
             // Overlay on the taskbar root grid (edge/start positions).
@@ -3195,8 +3367,11 @@ static bool InjectTickerGrid() {
         g_tickerGrid = ticker;
         g_injectionParent = target.grid;
         g_tickerColumn = target.column;
+        ClearDeferredInjectionListener();
 
         UpdateTickerContents();
+        Wh_Log(L"StockTicker: injected successfully (position=%s, column=%d)",
+               settings.position.c_str(), target.column);
         return true;
     } catch (...) {
         Wh_Log(L"StockTicker: InjectTickerGrid exception");
@@ -3204,36 +3379,20 @@ static bool InjectTickerGrid() {
     }
 }
 
-// Runs on the taskbar UI thread. Retries until the tray grid is ready.
-static void InjectWithRetry() {
-    if (g_unloading) {
-        return;
-    }
-    InjectTickerGrid();
-}
-
-// Persistent injection retry driven by the fetch thread. Without it the mod
-// would give up after a few seconds at boot, when the taskbar XAML is still
-// initializing, and never appear until explorer restarts or the mod is
-// re-enabled.
-static void TryInjectIfNeeded() {
-    if (g_unloading || g_tickerGrid) {
-        return;
-    }
-    HWND hWnd = g_taskbarWnd ? g_taskbarWnd : FindCurrentProcessTaskbarWnd();
-    if (hWnd && IsWindow(hWnd)) {
-        g_taskbarWnd = hWnd;
-        RunFromWindowThread(hWnd, [](void*) { InjectWithRetry(); }, nullptr);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Taskbar.dll symbol hooks
 // ---------------------------------------------------------------------------
 
+// taskbar.dll supplies the private TaskbarHost accessors used to get the
+// Windows 11 taskbar XamlRoot.
+static HMODULE g_hookedTaskbarDll = nullptr;
+
 using TrayUI_StartTaskbar_t = void(WINAPI*)(void*);
 static TrayUI_StartTaskbar_t TrayUI_StartTaskbar_Original = nullptr;
 
+// Runs on the taskbar UI thread after Shell_TrayWnd and its XAML host have
+// been created. This is the boot-time injection entry point; no retry loop is
+// used here.
 static void WINAPI TrayUI_StartTaskbar_Hook(void* pThis) {
     TrayUI_StartTaskbar_Original(pThis);
 
@@ -3241,30 +3400,22 @@ static void WINAPI TrayUI_StartTaskbar_Hook(void* pThis) {
         return;
     }
 
-    HWND hWnd = FindCurrentProcessTaskbarWnd();
-    if (!hWnd) {
+    g_taskbarWnd = FindCurrentProcessTaskbarWnd();
+    if (!g_taskbarWnd) {
+        Wh_Log(L"StockTicker: StartTaskbar completed but Shell_TrayWnd is unavailable");
         return;
     }
 
-    g_taskbarWnd = hWnd;
     RemoveTickerGrid();
-    InjectWithRetry();
+    if (!InjectTickerGrid()) {
+        Wh_Log(L"StockTicker: StartTaskbar injection deferred: XAML target unavailable");
+    }
 }
 
-static bool HookTaskbarDllSymbols() {
-    static const wchar_t* const kCandidates[] = {
-        L"taskbar.dll",
-    };
-
-    HMODULE hModule = nullptr;
-    for (const wchar_t* name : kCandidates) {
-        hModule = LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (hModule) {
-            break;
-        }
-    }
-    if (!hModule) {
-        return false;
+// Installs the taskbar.dll symbol hooks on an already-loaded module.
+static bool HookTaskbarSymbolsOnModule(HMODULE hModule) {
+    if (!hModule || hModule == g_hookedTaskbarDll) {
+        return hModule != nullptr;
     }
 
     WindhawkUtils::SYMBOL_HOOK taskbarDllHooks[] = {
@@ -3289,6 +3440,8 @@ static bool HookTaskbarDllSymbols() {
                                     ARRAYSIZE(taskbarDllHooks))) {
         return false;
     }
+
+    g_hookedTaskbarDll = hModule;
     return true;
 }
 
@@ -3301,13 +3454,25 @@ BOOL Wh_ModInit() {
 
     g_unloading = false;
     g_taskbarWnd = nullptr;
+    g_hookedTaskbarDll = nullptr;
+    InterlockedExchange(&g_stop, 0);
 
     LoadSettings();
 
-    if (!HookTaskbarDllSymbols()) {
-        Wh_Log(L"StockTicker: failed to hook taskbar.dll symbols");
+    // Resolve the taskbar host accessors. Windhawk is responsible for loading
+    // this mod into Explorer; this only obtains the XamlRoot access symbols.
+    HMODULE taskbarModule = LoadLibraryExW(
+        L"taskbar.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!taskbarModule) {
+        Wh_Log(L"StockTicker: failed to load taskbar.dll, error=%u",
+               GetLastError());
         return FALSE;
     }
+    if (!HookTaskbarSymbolsOnModule(taskbarModule)) {
+        Wh_Log(L"StockTicker: failed to hook taskbar.dll symbols during init");
+        return FALSE;
+    }
+    Wh_Log(L"StockTicker: taskbar.dll symbols hooked during init");
 
     g_refreshEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!g_refreshEvent) {
@@ -3322,13 +3487,22 @@ void Wh_ModAfterInit() {
 
     g_fetchThread =
         CreateThread(nullptr, 0, FetchThreadProc, nullptr, 0, nullptr);
+    if (!g_fetchThread) {
+        Wh_Log(L"StockTicker: failed to create fetch thread, error=%u",
+               GetLastError());
+    }
     if (g_refreshEvent) {
         SetEvent(g_refreshEvent);
     }
 
     HWND hWnd = g_taskbarWnd;
     if (hWnd && IsWindow(hWnd)) {
-        RunFromWindowThread(hWnd, [](void*) { InjectWithRetry(); }, nullptr);
+        if (!RunFromWindowThread(
+                hWnd, [](void*) { InjectTickerGrid(); }, nullptr)) {
+            Wh_Log(L"StockTicker: initial taskbar UI-thread dispatch failed");
+        }
+    } else {
+        Wh_Log(L"StockTicker: initial injection skipped: Shell_TrayWnd unavailable");
     }
 }
 
@@ -3348,7 +3522,13 @@ void Wh_ModBeforeUninit() {
 
     HWND hWnd = g_taskbarWnd;
     if (hWnd && IsWindow(hWnd)) {
-        RunFromWindowThread(hWnd, [](void*) { RemoveTickerGrid(); }, nullptr);
+        RunFromWindowThread(
+            hWnd,
+            [](void*) {
+                ClearDeferredInjectionListener();
+                RemoveTickerGrid();
+            },
+            nullptr);
     }
 }
 
@@ -3377,7 +3557,7 @@ BOOL Wh_ModSettingsChanged(BOOL* bReload) {
             hWnd,
             [](void*) {
                 RemoveTickerGrid();
-                InjectWithRetry();
+                InjectTickerGrid();
             },
             nullptr);
     }
