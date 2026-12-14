@@ -4,13 +4,13 @@
 // @name:zh-CN      股票盯盘
 // @description     Live A-share, Hong Kong and US stock quotes embedded in the Windows 11 taskbar, with switchable Tencent/Eastmoney data sources and customizable display
 // @description:zh-CN 在 Windows 11 任务栏嵌入 A 股、港股、美股实时行情，支持腾讯/东方财富数据源切换与显示自定义
-// @version         1.0.1
+// @version         1.0.3
 // @author          AnchorOT
 // @github          https://github.com/AnchorOT
 // @homepage        https://github.com/AnchorOT/windhawk-stock-ticker
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -loleaut32 -lruntimeobject -luuid -luser32 -lwindowsapp -lshell32 -lgdi32 -lshlwapi -lwindowscodecs -ldwmapi -lshcore -lksuser -ladvapi32
+// @compilerOptions -lole32 -loleaut32 -lruntimeobject -luuid -luser32 -lwindowsapp -lshell32 -lgdi32 -lshlwapi -lwindowscodecs -ldwmapi -lshcore -lksuser -ladvapi32 -lwinhttp
 // @license         MIT
 // ==/WindhawkMod==
 
@@ -453,6 +453,7 @@ light/dark theme).
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Text.h>
 #include <winrt/Windows.UI.Xaml.h>
+#include <winrt/Windows.UI.Xaml.Automation.Peers.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
@@ -461,13 +462,13 @@ light/dark theme).
 #include <winrt/Windows.UI.Xaml.Automation.h>
 
 #include <windows.h>
+#include <winhttp.h>
 
 #include <windhawk_utils.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -815,6 +816,61 @@ static bool LooksLikeDirectCode(const std::wstring& lowerInput) {
 static std::map<std::wstring, std::wstring> g_resolvedCodes;
 static std::mutex g_resolvedCodesMutex;
 
+static std::atomic<bool> g_stop{false};
+
+struct InternetHandle {
+    HINTERNET value;
+    ~InternetHandle() { if (value) WinHttpCloseHandle(value); }
+};
+struct UrlContent {
+    std::string body;
+    const char* data = nullptr;
+    size_t length = 0;
+    int statusCode = 0;
+};
+
+// Synchronous I/O belongs exclusively to the fetch thread. Stop between every
+// operation; unloading joins that thread before releasing any mod resources.
+static std::unique_ptr<UrlContent> FetchUrlContent(PCWSTR url) {
+    if (g_stop) return nullptr;
+    URL_COMPONENTS parts{sizeof(parts)};
+    parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = -1;
+    if (!WinHttpCrackUrl(url, 0, 0, &parts)) return nullptr;
+    std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+    std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
+    if (parts.dwExtraInfoLength) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+    InternetHandle session{WinHttpOpen(L"Windhawk Stock Ticker", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
+    if (!session.value || !WinHttpSetTimeouts(session.value, 2000, 3000, 3000, 3000) || g_stop) return nullptr;
+    InternetHandle connection{WinHttpConnect(session.value, host.c_str(), parts.nPort, 0)};
+    if (!connection.value || g_stop) return nullptr;
+    InternetHandle request{WinHttpOpenRequest(connection.value, L"GET", path.c_str(), nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+        parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0)};
+    if (!request.value || g_stop) return nullptr;
+    ULONGLONG started = GetTickCount64();
+    if (!WinHttpSendRequest(request.value, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+        WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || g_stop) return nullptr;
+    if (!WinHttpReceiveResponse(request.value, nullptr) || g_stop) return nullptr;
+    auto content = std::make_unique<UrlContent>();
+    DWORD status = 0, statusSize = sizeof(status);
+    if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX)) return nullptr;
+    content->statusCode = static_cast<int>(status);
+    char buffer[8192];
+    for (;;) {
+        if (g_stop || GetTickCount64() - started >= 10000) return nullptr;
+        DWORD read = 0;
+        if (!WinHttpReadData(request.value, buffer, sizeof(buffer), &read)) return nullptr;
+        if (!read) break;
+        if (content->body.size() + read > 2 * 1024 * 1024) return nullptr;
+        content->body.append(buffer, read);
+    }
+    content->data = content->body.data();
+    content->length = content->body.size();
+    return content;
+}
+
 static std::wstring ResolveSymbol(const std::wstring& input,
                                   bool enableSearch) {
     std::wstring lower = ToLower(input);
@@ -840,7 +896,7 @@ static std::wstring ResolveSymbol(const std::wstring& input,
         L"fundFlag=1&app=official_website&c=1&query=" +
         UrlEncodeUtf8(input);
 
-    const WH_URL_CONTENT* content = Wh_GetUrlContent(url.c_str(), nullptr);
+    auto content = FetchUrlContent(url.c_str());
     std::wstring resolved;
     if (content && content->statusCode == 200 && content->data &&
         content->length > 0) {
@@ -849,7 +905,6 @@ static std::wstring ResolveSymbol(const std::wstring& input,
         if (ExtractFirstCode(json, extracted)) {
             resolved = NormalizeCode(extracted);
         }
-        Wh_FreeUrlContent(content);
     }
 
     if (resolved.empty()) {
@@ -1181,10 +1236,10 @@ static void ParseEastmoneyResponse(
 // Shared state and forward declarations
 // ---------------------------------------------------------------------------
 
-static HWND g_taskbarWnd = nullptr;
+static std::atomic<HWND> g_taskbarWnd{nullptr};
 static std::atomic<bool> g_unloading{false};
 
-static volatile LONG g_stop = 0;
+
 static HANDLE g_refreshEvent = nullptr;
 static HANDLE g_fetchThread = nullptr;
 
@@ -1408,7 +1463,7 @@ static bool ParseMarketStatus(const std::wstring& text, MarketStatus& out) {
 static void FetchMarketStatus() {
     const wchar_t* url =
         L"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=sh000001";
-    const WH_URL_CONTENT* content = Wh_GetUrlContent(url, nullptr);
+    auto content = FetchUrlContent(url);
     if (!content) {
         Wh_Log(L"StockTicker: market status request failed (no content)");
         return;
@@ -1432,7 +1487,6 @@ static void FetchMarketStatus() {
         Wh_Log(L"StockTicker: market status request failed (status=%d)",
                content->statusCode);
     }
-    Wh_FreeUrlContent(content);
 }
 
 static bool IsMarketOpen(const MarketStatus& status, Market market) {
@@ -1624,8 +1678,7 @@ static DWORD WINAPI FetchThreadProc(LPVOID) {
                     }
                 }
 
-                const WH_URL_CONTENT* content =
-                    Wh_GetUrlContent(url.c_str(), nullptr);
+                auto content = FetchUrlContent(url.c_str());
                 if (!content) {
                     success = false;
                     break;
@@ -1634,7 +1687,6 @@ static DWORD WINAPI FetchThreadProc(LPVOID) {
                 if (content->statusCode != 200 || !content->data ||
                     content->length == 0) {
                     success = false;
-                    Wh_FreeUrlContent(content);
                     break;
                 }
 
@@ -1645,7 +1697,6 @@ static DWORD WINAPI FetchThreadProc(LPVOID) {
                     ParseTencentResponse(content->data, content->length,
                                          parsedQuotes);
                 }
-                Wh_FreeUrlContent(content);
             }
         }
 
@@ -1802,8 +1853,12 @@ static TaskbarHost_FrameHeight_t TaskbarHost_FrameHeight_Original = nullptr;
 static Std_Ref_Decref_t Std_Ref_Decref_Original = nullptr;
 static void* CTaskBand_ITaskListWndSite_vftable = nullptr;
 static void* CSecondaryTaskBand_ITaskListWndSite_vftable = nullptr;
+[[clang::no_destroy]] static winrt::weak_ref<FrameworkElement> g_taskbarFrame;
 
 static XamlRoot GetTaskbarXamlRoot(HWND hTaskbarWnd) {
+    if (auto frame = g_taskbarFrame.get()) {
+        return frame.XamlRoot();
+    }
     wchar_t clsBuf[64] = {};
     GetClassNameW(hTaskbarWnd, clsBuf, ARRAYSIZE(clsBuf));
     bool isSecondary = _wcsicmp(clsBuf, L"Shell_SecondaryTrayWnd") == 0;
@@ -2092,25 +2147,20 @@ static FrameworkElement FindChildByName(FrameworkElement const& root,
 }
 
 static Grid FindTaskbarRootGrid(FrameworkElement const& root) {
-    FrameworkElement taskbarFrame = nullptr;
+    if (winrt::get_class_name(root) == L"Taskbar.TaskbarFrame") {
+        auto rootGrid = FindChildByName(root, L"RootGrid");
+        return rootGrid ? rootGrid.try_as<Grid>() : nullptr;
+    }
+
     int count = VisualTreeHelper::GetChildrenCount(root);
-    for (int i = 0; i < count; i++) {
-        auto child =
-            VisualTreeHelper::GetChild(root, i).try_as<FrameworkElement>();
-        if (child) {
-            auto className = winrt::get_class_name(child);
-            if (className == L"Taskbar.TaskbarFrame") {
-                taskbarFrame = child;
-                break;
+    for (int i = 0; i < count; ++i) {
+        if (auto child = VisualTreeHelper::GetChild(root, i).try_as<FrameworkElement>()) {
+            if (auto grid = FindTaskbarRootGrid(child)) {
+                return grid;
             }
         }
     }
-    if (!taskbarFrame) {
-        return nullptr;
-    }
-
-    auto rootGrid = FindChildByName(taskbarFrame, L"RootGrid");
-    return rootGrid ? rootGrid.try_as<Grid>() : nullptr;
+    return nullptr;
 }
 
 // The taskbar window can be created before SystemTrayFrameGrid is added to
@@ -3249,7 +3299,7 @@ static void RemoveTickerGrid() {
 
 // Runs on the taskbar UI thread.
 static bool InjectTickerGrid(bool logDeferred) {
-    HWND hWnd = g_taskbarWnd ? g_taskbarWnd : FindCurrentProcessTaskbarWnd();
+    HWND hWnd = g_taskbarWnd ? g_taskbarWnd.load() : FindCurrentProcessTaskbarWnd();
     if (!hWnd) {
         if (logDeferred) {
             Wh_Log(L"StockTicker: inject deferred: Shell_TrayWnd not found");
@@ -3380,12 +3430,123 @@ static bool InjectTickerGrid(bool logDeferred) {
 }
 
 // ---------------------------------------------------------------------------
-// Taskbar.dll symbol hooks
+// Taskbar View lifecycle hooks and legacy host fallback
 // ---------------------------------------------------------------------------
 
-// taskbar.dll supplies the private TaskbarHost accessors used to get the
-// Windows 11 taskbar XamlRoot.
+// Use TaskbarHost for existing taskbars and View hooks as a fallback.
 static HMODULE g_hookedTaskbarDll = nullptr;
+
+using TaskbarFrame_OnPointerMoved_t = int(WINAPI*)(void*, void*);
+static TaskbarFrame_OnPointerMoved_t TaskbarFrame_OnPointerMoved_Original;
+using TaskbarFrame_ArrangeOverride_t = int(WINAPI*)(void*, winrt::Windows::Foundation::Size, winrt::Windows::Foundation::Size*);
+static TaskbarFrame_ArrangeOverride_t TaskbarFrame_ArrangeOverride_Original;
+[[clang::no_destroy]] static winrt::Windows::Foundation::IAsyncAction g_captureAction{nullptr};
+
+static FrameworkElement GetTaskbarFrame(void* self) {
+    FrameworkElement frame{nullptr};
+    if (self) {
+        reinterpret_cast<IUnknown*>(self)->QueryInterface(
+            winrt::guid_of<FrameworkElement>(), winrt::put_abi(frame));
+    }
+    return frame;
+}
+
+static void CaptureTaskbarFrame(void* self) {
+    if (g_unloading) {
+        return;
+    }
+    try {
+        auto frame = GetTaskbarFrame(self);
+        if (!frame || winrt::get_class_name(frame) != L"Taskbar.TaskbarFrame") {
+            return;
+        }
+        // Pointer events are frequent: an unchanged, live frame needs no
+        // window lookup, automation peer, or root traversal.
+        if (g_tickerGrid && g_taskbarFrame.get() == frame && frame.IsLoaded()) return;
+        auto root = frame.XamlRoot();
+        if (!root) {
+            return;
+        }
+        // Only capture the primary taskbar, as with the host-accessor path.
+        HWND taskbar = FindCurrentProcessTaskbarWnd();
+        RECT taskbarRect{};
+        if (!taskbar || !GetWindowRect(taskbar, &taskbarRect)) {
+            return;
+        }
+        if (GetSystemMetrics(SM_CMONITORS) > 1) {
+            auto peer = winrt::Windows::UI::Xaml::Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(frame);
+            if (!peer) return;
+            auto bounds = peer.GetBoundingRectangle();
+            POINT center{static_cast<LONG>(bounds.X + bounds.Width / 2),
+                         static_cast<LONG>(bounds.Y + bounds.Height / 2)};
+            if (bounds.Width <= 0 || bounds.Height <= 0 || !PtInRect(&taskbarRect, center)) return;
+        }
+        auto source = root.Content().try_as<FrameworkElement>();
+        if (!source) {
+            return;
+        }
+        auto previous = g_taskbarFrame.get();
+        if (previous && previous != frame) {
+            RemoveTickerGrid();
+        }
+        g_taskbarFrame = winrt::make_weak(frame);
+        g_taskbarWnd = taskbar;
+        if (!g_tickerGrid) {
+            InjectTickerGrid(false);
+        }
+    } catch (...) {
+        Wh_Log(L"StockTicker: TaskbarFrame capture failed, HRESULT=0x%08X",
+               static_cast<unsigned>(winrt::to_hresult()));
+    }
+}
+
+static int WINAPI TaskbarFrame_OnPointerMoved_Hook(void* self, void* args) {
+    int result = TaskbarFrame_OnPointerMoved_Original(self, args);
+    CaptureTaskbarFrame(self);
+    return result;
+}
+
+static int WINAPI TaskbarFrame_ArrangeOverride_Hook(void* self,
+        winrt::Windows::Foundation::Size size, winrt::Windows::Foundation::Size* result) {
+    int status = TaskbarFrame_ArrangeOverride_Original(self, size, result);
+    if (!g_unloading && !g_tickerGrid && !g_captureAction && SUCCEEDED(status)) {
+        // Queue insertion after the layout pass; never mutate the visual tree
+        // from inside ArrangeOverride.
+        try {
+            if (auto frame = GetTaskbarFrame(self)) {
+                auto weak = winrt::make_weak(frame);
+                g_captureAction = frame.Dispatcher().RunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::Low,
+                    [weak] {
+                        g_captureAction = nullptr;
+                        if (auto current = weak.get()) CaptureTaskbarFrame(winrt::get_abi(current));
+                    });
+            }
+        } catch (...) {
+            Wh_Log(L"StockTicker: queueing frame capture failed, HRESULT=0x%08X",
+                   static_cast<unsigned>(winrt::to_hresult()));
+        }
+    }
+    return status;
+}
+
+// All View objects and subscriptions must be released on the taskbar UI thread.
+static void ClearTaskbarViewState() {
+    if (g_captureAction) {
+        g_captureAction.Cancel();
+        g_captureAction = nullptr;
+    }
+    g_taskbarFrame = {};
+}
+
+static bool HookTaskbarViewSymbols(HMODULE module) {
+    WindhawkUtils::SYMBOL_HOOK hooks[] = {
+        {{LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarFrame,struct winrt::Windows::UI::Xaml::IFrameworkElementOverrides>::ArrangeOverride(struct winrt::Windows::Foundation::Size,struct winrt::Windows::Foundation::Size *))"},
+         &TaskbarFrame_ArrangeOverride_Original, TaskbarFrame_ArrangeOverride_Hook, true},
+        {{LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarFrame,struct winrt::Windows::UI::Xaml::Controls::IControlOverrides>::OnPointerMoved(void *))"},
+         &TaskbarFrame_OnPointerMoved_Original, TaskbarFrame_OnPointerMoved_Hook},
+    };
+    return WindhawkUtils::HookSymbols(module, hooks, ARRAYSIZE(hooks));
+}
 
 using TrayUI_StartTaskbar_t = void(WINAPI*)(void*);
 static TrayUI_StartTaskbar_t TrayUI_StartTaskbar_Original = nullptr;
@@ -3422,18 +3583,18 @@ static bool HookTaskbarSymbolsOnModule(HMODULE hModule) {
         {{LR"(const CTaskBand::`vftable'{for `ITaskListWndSite'})"},
          &CTaskBand_ITaskListWndSite_vftable},
         {{LR"(const CSecondaryTaskBand::`vftable'{for `ITaskListWndSite'})"},
-         &CSecondaryTaskBand_ITaskListWndSite_vftable},
+         &CSecondaryTaskBand_ITaskListWndSite_vftable, nullptr, true},
         {{LR"(public: virtual class std::shared_ptr<class TaskbarHost> __cdecl CTaskBand::GetTaskbarHost(void)const )"},
          &CTaskBand_GetTaskbarHost_Original},
         {{LR"(public: virtual class std::shared_ptr<class TaskbarHost> __cdecl CSecondaryTaskBand::GetTaskbarHost(void)const )"},
-         &CSecondaryTaskBand_GetTaskbarHost_Original},
+         &CSecondaryTaskBand_GetTaskbarHost_Original, nullptr, true},
         {{LR"(public: int __cdecl TaskbarHost::FrameHeight(void)const )"},
          &TaskbarHost_FrameHeight_Original},
         {{LR"(public: void __cdecl std::_Ref_count_base::_Decref(void))"},
          &Std_Ref_Decref_Original},
         {{LR"(public: virtual void __cdecl TrayUI::StartTaskbar(void))"},
          &TrayUI_StartTaskbar_Original,
-         TrayUI_StartTaskbar_Hook},
+         TrayUI_StartTaskbar_Hook, true},
     };
 
     if (!WindhawkUtils::HookSymbols(hModule, taskbarDllHooks,
@@ -3455,24 +3616,9 @@ BOOL Wh_ModInit() {
     g_unloading = false;
     g_taskbarWnd = nullptr;
     g_hookedTaskbarDll = nullptr;
-    InterlockedExchange(&g_stop, 0);
+    g_stop = false;
 
     LoadSettings();
-
-    // Resolve the taskbar host accessors. Windhawk is responsible for loading
-    // this mod into Explorer; this only obtains the XamlRoot access symbols.
-    HMODULE taskbarModule = LoadLibraryExW(
-        L"taskbar.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!taskbarModule) {
-        Wh_Log(L"StockTicker: failed to load taskbar.dll, error=%u",
-               GetLastError());
-        return FALSE;
-    }
-    if (!HookTaskbarSymbolsOnModule(taskbarModule)) {
-        Wh_Log(L"StockTicker: failed to hook taskbar.dll symbols during init");
-        return FALSE;
-    }
-    Wh_Log(L"StockTicker: taskbar.dll symbols hooked during init");
 
     g_refreshEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!g_refreshEvent) {
@@ -3482,40 +3628,79 @@ BOOL Wh_ModInit() {
     return TRUE;
 }
 
-void Wh_ModAfterInit() {
-    g_taskbarWnd = FindCurrentProcessTaskbarWnd();
-
-    g_fetchThread =
-        CreateThread(nullptr, 0, FetchThreadProc, nullptr, 0, nullptr);
-    if (!g_fetchThread) {
-        Wh_Log(L"StockTicker: failed to create fetch thread, error=%u",
-               GetLastError());
+// Symbol lookup can involve network I/O. Never perform it from a DLL load
+// callback or while Explorer is creating its taskbar.
+static DWORD WINAPI InitializeAndFetch(LPVOID) {
+    HMODULE taskbarModule = nullptr;
+    HWND taskbar = nullptr;
+    const auto started = GetTickCount64();
+    while (!g_stop) {
+        taskbar = FindCurrentProcessTaskbarWnd();
+        taskbarModule = GetModuleHandleW(L"taskbar.dll");
+        if (taskbar && taskbarModule) break;
+        if (GetTickCount64() - started >= 10000) break;
+        WaitForSingleObject(g_refreshEvent, 250);
     }
-    if (g_refreshEvent) {
-        SetEvent(g_refreshEvent);
-    }
+    if (g_stop || !taskbar) return 0;
 
-    HWND hWnd = g_taskbarWnd;
-    if (hWnd && IsWindow(hWnd)) {
-        if (!RunFromWindowThread(
-                hWnd, [](void*) { InjectTickerGrid(); }, nullptr)) {
-            Wh_Log(L"StockTicker: initial taskbar UI-thread dispatch failed");
+    g_taskbarWnd = taskbar;
+    if (taskbarModule && HookTaskbarSymbolsOnModule(taskbarModule) &&
+        !g_stop && Wh_ApplyHookOperations()) {
+        // The window can appear a few seconds before its XAML root is ready.
+        // Probe on the UI thread, including when enabling after startup.
+        for (int attempt = 0; attempt < 20 && !g_stop; ++attempt) {
+            bool mounted = false;
+            RunFromWindowThread(taskbar, [](void* result) {
+                if (g_unloading) return;
+                try {
+                    *static_cast<bool*>(result) = g_tickerGrid || InjectTickerGrid(false);
+                } catch (...) {
+                    Wh_Log(L"StockTicker: initial taskbar root lookup failed");
+                }
+            }, &mounted);
+            if (mounted) return FetchThreadProc(nullptr);
+            WaitForSingleObject(g_refreshEvent, 250);
         }
-    } else {
-        Wh_Log(L"StockTicker: initial injection skipped: Shell_TrayWnd unavailable");
+    }
+
+    if (g_stop) return 0;
+    HMODULE view = GetModuleHandleW(L"Taskbar.View.dll");
+    if (!view) view = GetModuleHandleW(L"ExplorerExtensions.dll");
+    if (!view || !HookTaskbarViewSymbols(view) || g_stop || !Wh_ApplyHookOperations()) {
+        Wh_Log(L"StockTicker: no compatible taskbar symbols available");
+        return 0;
+    }
+    return FetchThreadProc(nullptr);
+}
+
+void Wh_ModAfterInit() {
+    g_fetchThread = CreateThread(nullptr, 0, InitializeAndFetch, nullptr, 0, nullptr);
+    if (!g_fetchThread) {
+        Wh_Log(L"StockTicker: failed to create worker thread, error=%u", GetLastError());
     }
 }
 
 void Wh_ModBeforeUninit() {
     g_unloading = true;
 
-    InterlockedExchange(&g_stop, 1);
+    g_stop = true;
     if (g_refreshEvent) {
         SetEvent(g_refreshEvent);
     }
 
     if (g_fetchThread) {
-        WaitForSingleObject(g_fetchThread, 1500);
+        while (WaitForSingleObject(g_fetchThread, 0) == WAIT_TIMEOUT) {
+            DWORD wait = MsgWaitForMultipleObjectsEx(1, &g_fetchThread, INFINITE,
+                QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
+            if (wait == WAIT_OBJECT_0 + 1) {
+                MSG message;
+                PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
+            } else if (wait != WAIT_OBJECT_0) {
+                Wh_Log(L"StockTicker: worker join failed, error=%u", GetLastError());
+                WaitForSingleObject(g_fetchThread, INFINITE);
+                break;
+            }
+        }
         CloseHandle(g_fetchThread);
         g_fetchThread = nullptr;
     }
@@ -3525,6 +3710,7 @@ void Wh_ModBeforeUninit() {
         RunFromWindowThread(
             hWnd,
             [](void*) {
+                ClearTaskbarViewState();
                 ClearDeferredInjectionListener();
                 RemoveTickerGrid();
             },
